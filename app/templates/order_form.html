@@ -1,0 +1,93 @@
+{% extends "base.html" %}
+{% block title %}{{ "整张更正接卷单" if editing else "新建接卷单" }}{% endblock %}
+{% block content %}
+<h1>{{ "整张更正接卷单" if editing else "新建接卷单" }}</h1>
+
+<div class="card">
+  <p class="muted">
+    按顺序填写每段取自哪卷、来源起止毫米、是否倒卷；来源可以是母卷，也可以引用已经接成的成品卷。
+    所有区间从零计、含起点不含终点。提交为整单事务：若形成循环引用或任一裁段越界，整单退回，查询沿用原数据。
+    更正成功后立即按新单供数；改单只重算本卷覆盖，跳过下游卷。
+  </p>
+  <form method="post">
+    <p>
+      成品卷号：
+      {% if editing %}
+        <code>{{ roll_id }}</code>（更正时卷号不可改）
+      {% else %}
+        <input name="roll_id" required placeholder="如 F003" value="{{ roll_id or '' }}">
+      {% endif %}
+    </p>
+    <table>
+      <thead>
+        <tr><th>#</th><th>来源类型</th><th>来源卷号</th><th>起点 (mm)</th><th>终点 (mm)</th><th>倒卷</th><th></th></tr>
+      </thead>
+      <tbody id="segBody"></tbody>
+    </table>
+    <button type="button" id="addBtn">＋ 添加一段</button>
+    <button type="submit" class="primary">提交接卷单</button>
+  </form>
+</div>
+
+<div class="card">
+  <h2>可用卷号</h2>
+  <p>母卷：
+    {% for p in parents %}<code>{{ p.roll_id }}</code>({{ p.length_mm }}mm) {% else %}<span class="muted">无</span>{% endfor %}
+  </p>
+  <p>成品卷：
+    {% for r in rolls %}<code>{{ r.roll_id }}</code>({{ r.total_length_mm }}mm) {% else %}<span class="muted">无</span>{% endfor %}
+  </p>
+</div>
+
+<datalist id="rollIds">
+  {% for p in parents %}<option value="{{ p.roll_id }}">母卷，长 {{ p.length_mm }} mm</option>{% endfor %}
+  {% for r in rolls %}<option value="{{ r.roll_id }}">成品卷，总长 {{ r.total_length_mm }} mm</option>{% endfor %}
+</datalist>
+
+<template id="rowTpl">
+<tr>
+  <td class="idx"></td>
+  <td>
+    <input type="hidden" name="row_key" value="KEY">
+    <select name="source_type.KEY">
+      <option value="parent">母卷</option>
+      <option value="roll">成品卷</option>
+    </select>
+  </td>
+  <td><input name="source_ref.KEY" list="rollIds" placeholder="卷号" required></td>
+  <td><input name="start_mm.KEY" type="number" min="0" step="1" style="width:100px" required></td>
+  <td><input name="end_mm.KEY" type="number" min="0" step="1" style="width:100px" required></td>
+  <td style="text-align:center"><input type="checkbox" name="reversed.KEY"></td>
+  <td><button type="button" class="del">删除</button></td>
+</tr>
+</template>
+
+<script>
+const tpl = document.getElementById('rowTpl');
+const tbody = document.getElementById('segBody');
+let counter = 0;
+
+function renumber() {
+  [...tbody.rows].forEach((tr, i) => tr.querySelector('.idx').textContent = i + 1);
+}
+
+function addRow(data) {
+  const key = 'k' + (counter++);
+  tbody.insertAdjacentHTML('beforeend', tpl.innerHTML.replaceAll('KEY', key));
+  const tr = tbody.lastElementChild;
+  tr.querySelector('.del').addEventListener('click', () => { tr.remove(); renumber(); });
+  if (data) {
+    tr.querySelector(`select[name="source_type.${key}"]`).value = data.source_type;
+    tr.querySelector(`input[name="source_ref.${key}"]`).value = data.source_ref;
+    tr.querySelector(`input[name="start_mm.${key}"]`).value = data.start_raw;
+    tr.querySelector(`input[name="end_mm.${key}"]`).value = data.end_raw;
+    tr.querySelector(`input[name="reversed.${key}"]`).checked = !!data.reversed;
+  }
+  renumber();
+}
+
+document.getElementById('addBtn').addEventListener('click', () => addRow());
+const initial = {{ rows|tojson }};
+if (initial.length) { initial.forEach(addRow); } else { addRow(); }
+</script>
+{% endblock %}

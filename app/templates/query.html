@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block title %}未检查询{% endblock %}
+{% block content %}
+<h1>未检区间查询</h1>
+
+<div class="card">
+  <form method="get">
+    <p>
+      成品卷：
+      <select name="roll_id" required>
+        <option value="">— 请选择 —</option>
+        {% for o in orders %}
+        <option value="{{ o.roll_id }}" {% if rid == o.roll_id %}selected{% endif %}>
+          {{ o.roll_id }}（总长 {{ o.total_length_mm }} mm）
+        </option>
+        {% endfor %}
+      </select>
+      起点 (mm)：<input name="start" type="number" min="0" step="1" value="{{ a }}" required style="width:110px">
+      终点 (mm)：<input name="end" type="number" min="0" step="1" value="{{ b }}" required style="width:110px">
+      <button type="submit" class="primary">查询</button>
+    </p>
+    <p class="muted">区间从零计、含起点不含终点；只追溯与查询范围重叠的裁段，整次查询使用同一已提交状态。</p>
+  </form>
+</div>
+
+{% if result %}
+<div class="card">
+  <h2>结果：<code>{{ result.order.roll_id }}</code> [{{ result.a }}, {{ result.b }})</h2>
+  <p class="muted">
+    卷长 {{ result.order.total_length_mm }} mm · 数据版本 v{{ result.order.version }} ·
+    提交于 {{ result.order.updated_at }}（UTC）
+  </p>
+  {% if result.intervals %}
+  <table>
+    <tr><th>成品卷未检区间</th><th>长度 (mm)</th><th>母卷号</th><th>对应母卷区间</th></tr>
+    {% for iv in result.intervals %}
+    <tr>
+      <td><code>[{{ iv.start }}, {{ iv.end }})</code></td>
+      <td>{{ iv.end - iv.start }}</td>
+      <td><code>{{ iv.parent }}</code></td>
+      <td><code>[{{ iv.pstart }}, {{ iv.pend }})</code></td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}
+  <p>该范围全部已检，无未检区间。</p>
+  {% endif %}
+</div>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block title %}成品卷 {{ order.roll_id }}{% endblock %}
+{% block content %}
+<h1>成品卷 <code>{{ order.roll_id }}</code></h1>
+
+<div class="card">
+  <p>
+    总长 <b>{{ order.total_length_mm }}</b> mm · 版本 v{{ order.version }} ·
+    建单 {{ order.created_at }} · 更新 {{ order.updated_at }}（UTC）
+  </p>
+  <p>
+    <a href="{{ url_for('edit_order', roll_id=order.roll_id) }}">整张更正</a> ·
+    <a href="{{ url_for('query', roll_id=order.roll_id, start=0, end=order.total_length_mm) }}">查询整卷未检</a>
+  </p>
+</div>
+
+<div class="card">
+  <h2>拼接布局（{{ segs|length }} 段）</h2>
+  <table>
+    <tr><th>#</th><th>成品卷区间</th><th>来源类型</th><th>来源卷号</th><th>来源区间</th><th>倒卷</th></tr>
+    {% for s in segs %}
+    <tr>
+      <td>{{ s.seq }}</td>
+      <td><code>[{{ s.fstart }}, {{ s.fend }})</code></td>
+      <td>{{ "母卷" if s.source_type == "parent" else "成品卷" }}</td>
+      <td><code>{{ s.source_ref }}</code></td>
+      <td><code>[{{ s.start_mm }}, {{ s.end_mm }})</code></td>
+      <td>{{ "是" if s.reversed else "否" }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+</div>
+
+<div class="card">
+  <h2>未检覆盖（{{ cov|length }} 段，提交时预计算）</h2>
+  {% if cov %}
+  <table>
+    <tr><th>成品卷区间</th><th>长度 (mm)</th><th>母卷号</th><th>母卷区间</th><th>方向</th></tr>
+    {% for c in cov %}
+    <tr>
+      <td><code>[{{ c.start_mm }}, {{ c.end_mm }})</code></td>
+      <td>{{ c.end_mm - c.start_mm }}</td>
+      <td><code>{{ c.parent_roll_id }}</code></td>
+      <td><code>[{{ c.parent_start_mm }}, {{ c.parent_end_mm }})</code></td>
+      <td>{{ "反向" if c.orientation else "同向" }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}<p class="muted">整卷均已检，无未检区间。</p>{% endif %}
+  <p class="muted">注意：本卷若引用了其他成品卷，此处为其<b>提交时</b>的覆盖快照；上游改单后本卷不会自动重算（按需求跳过下游重算）。</p>
+</div>
+{% endblock %}

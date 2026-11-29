@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}导入 CSV{% endblock %}
+{% block content %}
+<h1>导入 CSV</h1>
+
+<div class="card">
+  <h2>文件格式（UTF-8，首行为表头）</h2>
+  <p><b>母卷表</b> <code>roll_id,length_mm</code>：每行一卷，长度为毫米正整数；同卷号重复导入会更新长度。</p>
+  <p><b>已检区间表</b> <code>roll_id,start_mm,end_mm</code>：每行一段已检区间；文件中出现的母卷，其已检区间会被整卷替换后重新写入。</p>
+  <p class="muted">
+    下载样例：<a href="{{ url_for('sample_file', filename='parent_rolls.csv') }}">parent_rolls.csv</a> ·
+    <a href="{{ url_for('sample_file', filename='inspections.csv') }}">inspections.csv</a>
+  </p>
+  <p class="muted">
+    导入为整批事务：任何一行非法、已检区间超出卷长、或新长度导致已提交裁段越界，整批退回，现有数据不变。
+    导入成功后按拓扑序重算全部成品卷覆盖。
+  </p>
+</div>
+
+<div class="card">
+  <form method="post" enctype="multipart/form-data">
+    <p>母卷表：<input type="file" name="parent_file" accept=".csv"></p>
+    <p>已检区间表：<input type="file" name="insp_file" accept=".csv"></p>
+    <button type="submit" class="primary">导入</button>
+  </form>
+</div>
+
+<div class="card">
+  <h2>或直接载入内置样例</h2>
+  <form method="post" action="{{ url_for('load_sample') }}">
+    <button type="submit">载入样例数据</button>
+  </form>
+</div>
+{% endblock %}

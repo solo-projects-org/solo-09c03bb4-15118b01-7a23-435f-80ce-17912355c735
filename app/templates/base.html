@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}铝箔卷未检区间追溯{% endblock %}</title>
+<style>
+  body{font-family:system-ui,"PingFang SC","Microsoft YaHei",sans-serif;margin:0;background:#f6f7f9;color:#222}
+  nav{background:#2c3e50;padding:10px 20px}
+  nav a{color:#ecf0f1;margin-right:18px;text-decoration:none}
+  nav a:hover{text-decoration:underline}
+  main{max-width:1040px;margin:20px auto;padding:0 16px}
+  table{border-collapse:collapse;width:100%;background:#fff;margin:12px 0}
+  th,td{border:1px solid #ddd;padding:6px 10px;text-align:left;font-size:14px}
+  th{background:#eef1f4}
+  .flash{padding:10px 14px;border-radius:6px;margin:8px 0;font-size:14px}
+  .flash.ok{background:#e6f7e6;border:1px solid #8ed08e}
+  .flash.err{background:#fdecea;border:1px solid #e6a19a}
+  .card{background:#fff;border:1px solid #e2e5e9;border-radius:8px;padding:16px;margin:12px 0}
+  input,select{padding:5px 6px;font-size:14px}
+  button,.btn{padding:6px 14px;font-size:14px;cursor:pointer;border:1px solid #bbb;border-radius:5px;background:#fff}
+  button.primary{background:#2c3e50;color:#fff;border-color:#2c3e50}
+  code{background:#eef1f4;padding:1px 5px;border-radius:4px}
+  .muted{color:#777;font-size:13px}
+  h1{font-size:22px} h2{font-size:18px}
+</style>
+</head>
+<body>
+<nav>
+  <a href="{{ url_for('index') }}">总览</a>
+  <a href="{{ url_for('import_csv') }}">导入 CSV</a>
+  <a href="{{ url_for('new_order') }}">新建接卷单</a>
+  <a href="{{ url_for('query') }}">未检查询</a>
+</nav>
+<main>
+{% with messages = get_flashed_messages(with_categories=true) %}
+  {% for cat, msg in messages %}<div class="flash {{ cat }}">{{ msg }}</div>{% endfor %}
+{% endwith %}
+{% block content %}{% endblock %}
+</main>
+</body>
+</html>

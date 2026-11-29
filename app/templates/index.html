@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>铝箔卷未检区间追溯</h1>
+<p class="muted">所有区间从零计，含起点、不含终点，单位毫米。例如 <code>[0,5000)</code> 表示 0 到 5000 毫米、不含 5000。</p>
+
+<div class="card">
+  <h2>母卷（{{ parents|length }}）</h2>
+  {% if parents %}
+  <table>
+    <tr><th>母卷号</th><th>长度 (mm)</th><th>已检区间</th></tr>
+    {% for p in parents %}
+    <tr>
+      <td><code>{{ p.roll_id }}</code></td>
+      <td>{{ p.length_mm }}</td>
+      <td>
+        {% set ivs = insp.get(p.roll_id, []) %}
+        {% if ivs %}
+          {% for s, e in ivs %}<code>[{{ s }}, {{ e }})</code>{% if not loop.last %} {% endif %}{% endfor %}
+        {% else %}<span class="muted">（无已检区间，全卷未检）</span>{% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}<p class="muted">尚未导入母卷，请先到「导入 CSV」或点击下方载入样例。</p>{% endif %}
+</div>
+
+<div class="card">
+  <h2>成品卷 / 接卷单（{{ orders|length }}）</h2>
+  {% if orders %}
+  <table>
+    <tr><th>成品卷号</th><th>总长 (mm)</th><th>段数</th><th>版本</th><th>更新时间 (UTC)</th><th>操作</th></tr>
+    {% for o in orders %}
+    <tr>
+      <td><code>{{ o.roll_id }}</code></td>
+      <td>{{ o.total_length_mm }}</td>
+      <td>{{ o.seg_count }}</td>
+      <td>v{{ o.version }}</td>
+      <td>{{ o.updated_at }}</td>
+      <td>
+        <a href="{{ url_for('roll_detail', roll_id=o.roll_id) }}">详情</a> ·
+        <a href="{{ url_for('edit_order', roll_id=o.roll_id) }}">整张更正</a> ·
+        <a href="{{ url_for('query', roll_id=o.roll_id, start=0, end=o.total_length_mm) }}">查询</a>
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}<p class="muted">尚无接卷单。</p>{% endif %}
+</div>
+
+<div class="card">
+  <h2>快速试用</h2>
+  <p>一键导入样例母卷/已检区间，并创建样例接卷单 <code>F001</code>（含倒卷段）与 <code>F002</code>（引用 F001）：</p>
+  <form method="post" action="{{ url_for('load_sample') }}">
+    <button type="submit" class="primary">载入样例数据</button>
+  </form>
+  <p class="muted">已存在的样例卷不会被覆盖；如需重置，删除数据目录下的 app.db 后重启。</p>
+</div>
+{% endblock %}
