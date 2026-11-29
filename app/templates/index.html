@@ -28,13 +28,17 @@
   <h2>成品卷 / 接卷单（{{ orders|length }}）</h2>
   {% if orders %}
   <table>
-    <tr><th>成品卷号</th><th>总长 (mm)</th><th>段数</th><th>版本</th><th>更新时间 (UTC)</th><th>操作</th></tr>
+    <tr><th>成品卷号</th><th>总长 (mm)</th><th>段数</th><th>版本</th><th>覆盖状态</th><th>更新时间 (UTC)</th><th>操作</th></tr>
     {% for o in orders %}
     <tr>
       <td><code>{{ o.roll_id }}</code></td>
       <td>{{ o.total_length_mm }}</td>
       <td>{{ o.seg_count }}</td>
       <td>v{{ o.version }}</td>
+      <td>
+        {% if o.roll_id in pending %}<span style="color:#b5651d">待下次导入刷新</span>
+        {% else %}已同步{% endif %}
+      </td>
       <td>{{ o.updated_at }}</td>
       <td>
         <a href="{{ url_for('roll_detail', roll_id=o.roll_id) }}">详情</a> ·

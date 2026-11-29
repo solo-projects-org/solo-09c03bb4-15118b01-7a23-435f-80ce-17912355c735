@@ -8,6 +8,43 @@ from . import db as dbmod
 from . import services
 
 
+def _flash_import_summary(summary):
+    """导入成功后提示本次增量结果（详细列表在导入页的“上次导入结果”）。"""
+    parent_count = summary.get("parent_count", 0)
+    insp_count = summary.get("insp_count", 0)
+    if summary["full_rebuild"]:
+        flash(
+            f"导入成功：母卷 {parent_count} 条、已检区间 {insp_count} 条；"
+            f"旧数据库升级后首次导入，已全量重建 {len(summary['recomputed'])} 卷覆盖",
+            "ok",
+        )
+    elif summary["recomputed"]:
+        flash(
+            f"导入成功：母卷 {parent_count} 条、已检区间 {insp_count} 条；"
+            "本次实际重算 " + str(len(summary["recomputed"])) + " 卷："
+            + "、".join(summary["recomputed"]),
+            "ok",
+        )
+    else:
+        flash(
+            f"导入成功：母卷 {parent_count} 条、已检区间 {insp_count} 条；"
+            "已检覆盖与母卷出处均无变化，未重算任何成品卷",
+            "ok",
+        )
+    if summary["changed_parents"]:
+        flash(
+            "已检覆盖发生变化的母卷：" + "、".join(summary["changed_parents"]),
+            "ok",
+        )
+    elif summary["recomputed"]:
+        flash("母卷已检范围无变化，仅补齐了待刷新的下游卷", "ok")
+    if summary["still_pending"]:
+        flash(
+            "仍待下次导入刷新的下游卷：" + "、".join(summary["still_pending"]),
+            "err",
+        )
+
+
 def create_app():
     app = Flask(__name__)
     data_dir = os.environ.get("DATA_DIR", os.path.join(os.getcwd(), "data"))
@@ -59,17 +96,23 @@ def create_app():
                 "SELECT o.*, (SELECT COUNT(*) FROM segments s WHERE s.roll_id = o.roll_id) AS seg_count "
                 "FROM splice_orders o ORDER BY o.roll_id"
             ).fetchall()
-            return parents, insp, orders
+            pending = {r["roll_id"] for r in conn.execute(
+                "SELECT roll_id FROM pending_coverage"
+            )}
+            return parents, insp, orders, pending
 
-        parents, insp, orders = read_txn(conn, work)
-        return render_template("index.html", parents=parents, insp=insp, orders=orders)
+        parents, insp, orders, pending = read_txn(conn, work)
+        return render_template("index.html", parents=parents, insp=insp,
+                               orders=orders, pending=pending)
 
     # ------------------------------------------------------------ CSV 导入
 
     @app.route("/import", methods=["GET", "POST"])
     def import_csv():
         if request.method == "GET":
-            return render_template("import.html")
+            conn = get_db()
+            last_import = read_txn(conn, lambda: services.load_import_summary(conn))
+            return render_template("import.html", last_import=last_import)
         pf = request.files.get("parent_file")
         inf = request.files.get("insp_file")
         try:
@@ -86,22 +129,25 @@ def create_app():
         if perr or ierr:
             for e in perr + ierr:
                 flash(e, "err")
-            flash("存在错误，整批导入已退回", "err")
+            flash("存在错误，整批导入已退回；现有数据、覆盖与待刷新标记均保持不变", "err")
             return redirect(url_for("import_csv"))
         conn = get_db()
         conn.execute("BEGIN IMMEDIATE")
         try:
-            services.import_csvs(conn, prows, irows)
+            summary = services.import_csvs(conn, prows, irows)
             conn.execute("COMMIT")
-            flash(
-                f"导入成功：母卷 {len(prows)} 条、已检区间 {len(irows)} 条；"
-                "已按拓扑序重算全部成品卷覆盖",
-                "ok",
-            )
         except services.ImportRejected as ex:
             conn.execute("ROLLBACK")
             for e in ex.errors:
                 flash(e, "err")
+            flash("存在错误，整批导入已退回；现有数据、覆盖与待刷新的改单影响保持不变，"
+                  "留待下次成功导入", "err")
+            return redirect(url_for("import_csv"))
+        except Exception as ex:  # 数据库等异常同样整批回滚，绝不留下半截状态
+            conn.execute("ROLLBACK")
+            flash(f"导入失败，整批已回滚：{ex}", "err")
+            return redirect(url_for("import_csv"))
+        _flash_import_summary(summary)
         return redirect(url_for("import_csv"))
 
     @app.route("/sample", methods=["POST"])
@@ -218,13 +264,17 @@ def create_app():
             cov = conn.execute(
                 "SELECT * FROM coverage WHERE roll_id = ? ORDER BY start_mm", (roll_id,)
             ).fetchall()
-            return order, segs, cov
+            pending = conn.execute(
+                "SELECT reason_roll_id FROM pending_coverage WHERE roll_id = ?",
+                (roll_id,),
+            ).fetchone()
+            return order, segs, cov, pending
 
         data = read_txn(conn, work)
         if data is None:
             flash(f"成品卷 {roll_id} 不存在", "err")
             return redirect(url_for("index"))
-        order, segs, cov = data
+        order, segs, cov, pending = data
         off, seg_rows = 0, []
         for s in segs:
             length = s["end_mm"] - s["start_mm"]
@@ -233,7 +283,8 @@ def create_app():
                                  start_mm=s["start_mm"], end_mm=s["end_mm"],
                                  reversed=s["reversed"]))
             off += length
-        return render_template("roll_detail.html", order=order, segs=seg_rows, cov=cov)
+        return render_template("roll_detail.html", order=order, segs=seg_rows,
+                               cov=cov, pending=pending)
 
     # ------------------------------------------------------------ 未检查询
 

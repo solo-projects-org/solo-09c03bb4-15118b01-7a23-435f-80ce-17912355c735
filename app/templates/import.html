@@ -12,10 +12,46 @@
     <a href="{{ url_for('sample_file', filename='inspections.csv') }}">inspections.csv</a>
   </p>
   <p class="muted">
-    导入为整批事务：任何一行非法、已检区间超出卷长、或新长度导致已提交裁段越界，整批退回，现有数据不变。
-    导入成功后按拓扑序重算全部成品卷覆盖。
+    导入为整批事务：任何一行非法、已检区间超出卷长、或新长度导致已提交裁段越界，整批退回，现有数据、覆盖与待刷新标记都不变。
+    导入成功后只重算<b>实际受影响</b>的成品卷。
+  </p>
+  <p class="muted">
+    判断口径：已检区间先裁剪再合并，拆分或合并后覆盖相同算“没变”；只有裁段实际取到的未检区间变了、
+    或母卷出处变了，才重算该卷。倒卷与多级接卷按实际取料位置换算。
+    接卷单更正后留下的下游旧快照，会在下一次成功导入时一并补齐（重传同一份文件也会补）。
   </p>
 </div>
+
+{% if last_import %}
+<div class="card">
+  <h2>上次导入结果</h2>
+  <p>
+    母卷 {{ last_import.parent_count }} 条 · 已检区间 {{ last_import.insp_count }} 条
+    {% if last_import.full_rebuild %}
+      · <b>旧库升级后首次导入，已全量重建一次</b>
+    {% endif %}
+  </p>
+  <p>
+    <b>实际重算的成品卷（{{ last_import.recomputed|length }}）</b>：
+    {% if last_import.recomputed %}
+      {% for r in last_import.recomputed %}<code>{{ r }}</code>{% if not loop.last %} {% endif %}{% endfor %}
+    {% else %}<span class="muted">无（没有成品卷需要重算）</span>{% endif %}
+  </p>
+  <p>
+    已检覆盖变化的母卷：
+    {% if last_import.changed_parents %}
+      {% for r in last_import.changed_parents %}<code>{{ r }}</code>{% if not loop.last %} {% endif %}{% endfor %}
+    {% else %}<span class="muted">无（拆分/合并后的覆盖与原来相同，或文件未包含该卷）</span>{% endif %}
+  </p>
+  {% if last_import.still_pending %}
+  <p>
+    <b>仍待下次导入刷新的下游卷</b>：
+    {% for r in last_import.still_pending %}<code>{{ r }}</code>{% if not loop.last %} {% endif %}{% endfor %}
+    <span class="muted">（导入后又发生了接卷单更正；下次成功导入会补齐）</span>
+  </p>
+  {% endif %}
+</div>
+{% endif %}
 
 <div class="card">
   <form method="post" enctype="multipart/form-data">

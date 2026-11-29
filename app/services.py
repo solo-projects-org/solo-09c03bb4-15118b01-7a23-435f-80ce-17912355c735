@@ -5,7 +5,9 @@ BEGIN IMMEDIATE / COMMIT / ROLLBACK 包住，保证整单原子性。
 """
 import csv
 import io
+import json
 import os
+import re
 from datetime import datetime, timezone
 
 
@@ -27,6 +29,11 @@ class ImportRejected(Exception):
 
 class QueryError(Exception):
     pass
+
+
+def _natural_key(s):
+    """让 F2 排在 F10 前面的自然排序键。"""
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", s)]
 
 
 # ---------------------------------------------------------------- CSV 解析
@@ -98,11 +105,102 @@ def parse_inspections_csv(text):
 
 # ---------------------------------------------------------------- CSV 导入
 
+def _normalize_intervals(pairs):
+    """排序并合并重叠/相接区间。拆分或合并但覆盖相同 → 归一化后相等。"""
+    merged = []
+    for s, e in sorted(pairs):
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _inspection_rows(conn, roll_id):
+    return [
+        (r["start_mm"], r["end_mm"]) for r in conn.execute(
+            "SELECT start_mm, end_mm FROM inspected_intervals WHERE roll_id = ?",
+            (roll_id,),
+        )
+    ]
+
+
+def _reverse_dependency_graph(conn):
+    """(source_type, 来源卷号) → 引用它的成品卷集合。用于找受影响的卷。"""
+    rev = {}
+    for row in conn.execute(
+        "SELECT roll_id, source_type, source_ref FROM segments"
+    ):
+        rev.setdefault((row["source_type"], row["source_ref"]), set()).add(
+            row["roll_id"]
+        )
+    return rev
+
+
+def _dependent_closure(rev, seeds):
+    """从若干来源（(source_type, 卷号)）出发，收集所有直接/间接下游成品卷。"""
+    affected, frontier = set(), list(seeds)
+    while frontier:
+        key = frontier.pop()
+        for child in rev.get(key, ()):
+            if child not in affected:
+                affected.add(child)
+                frontier.append(("roll", child))
+    return affected
+
+
+def _pending_roll_ids(conn):
+    return [r["roll_id"] for r in conn.execute(
+        "SELECT roll_id FROM pending_coverage"
+    )]
+
+
+def _meta_value(conn, key):
+    row = conn.execute(
+        "SELECT value FROM schema_meta WHERE key = ?", (key,)
+    ).fetchone()
+    return row["value"] if row else None
+
+
+def _save_import_summary(conn, summary):
+    """导入摘要随导入事务一起落库，页面刷新/换标签页也能看到实际重算的卷号。"""
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    conn.execute(
+        "INSERT INTO import_summary(id, payload, created_at) VALUES(1, ?, ?) "
+        "ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, "
+        "created_at = excluded.created_at",
+        (json.dumps(summary, ensure_ascii=False), now),
+    )
+
+
+def load_import_summary(conn):
+    row = conn.execute("SELECT payload FROM import_summary WHERE id = 1").fetchone()
+    return json.loads(row["payload"]) if row else None
+
+
 def import_csvs(conn, parent_rows, insp_rows):
-    """母卷 upsert；已检区间按文件中出现的卷整卷替换；随后重算全部成品卷覆盖。
+    """母卷 upsert；已检区间按文件中出现的卷整卷替换；随后增量重算覆盖。
+
+    只有实际变化才触发重算：
+    - 已检区间按归一化后的范围比较，拆分/合并但覆盖相同视为未变；
+    - 从变化母卷与待刷新下游出发，按依赖图收集可能受影响的卷；
+    - 逐卷在内存中算出“应有覆盖”并与已存快照比较，内容相同则不重算，
+      因此裁段未取到的区间变化、母卷出处未变都不会误重算。
 
     若更新后的母卷长度使任何已提交裁段越界，或已检区间超出卷长，整批退回。
+    旧库升级后首次成功导入会全量重建一次覆盖。
+    返回本次导入摘要（full_rebuild / recomputed / changed_parents）。
     """
+    insp_rolls, seen = [], set()
+    for rid, _s, _e in insp_rows:
+        if rid not in seen:
+            seen.add(rid)
+            insp_rolls.append(rid)
+    old_insp = {
+        rid: _normalize_intervals(_inspection_rows(conn, rid))
+        for rid in insp_rolls
+    }
+
     for rid, length in parent_rows:
         conn.execute(
             "INSERT INTO parent_rolls(roll_id, length_mm) VALUES(?, ?) "
@@ -124,7 +222,7 @@ def import_csvs(conn, parent_rows, insp_rows):
             f"第{r['seq'] + 1}段终点 {r['end_mm']}（越界），整批导入退回"
         )
 
-    affected, seen = [], set()
+    new_by_roll = {rid: [] for rid in insp_rolls}
     for rid, s, e in insp_rows:
         p = conn.execute(
             "SELECT length_mm FROM parent_rolls WHERE roll_id = ?", (rid,)
@@ -135,20 +233,63 @@ def import_csvs(conn, parent_rows, insp_rows):
             errors.append(
                 f"母卷 {rid} 的已检区间 [{s},{e}) 超出卷长 {p['length_mm']}"
             )
-        if rid not in seen:
-            seen.add(rid)
-            affected.append(rid)
+        new_by_roll[rid].append((s, e))
     if errors:
         raise ImportRejected(errors)
 
-    for rid in affected:
+    changed_parents = {
+        rid for rid in insp_rolls
+        if _normalize_intervals(new_by_roll[rid]) != old_insp[rid]
+    }
+
+    for rid in insp_rolls:
         conn.execute("DELETE FROM inspected_intervals WHERE roll_id = ?", (rid,))
     for rid, s, e in insp_rows:
         conn.execute(
             "INSERT INTO inspected_intervals(roll_id, start_mm, end_mm) VALUES(?, ?, ?)",
             (rid, s, e),
         )
-    recompute_all_coverage(conn)
+
+    summary = dict(full_rebuild=False,
+                   changed_parents=sorted(changed_parents, key=_natural_key),
+                   recomputed=[], still_pending=[], parent_count=len(parent_rows),
+                   insp_count=len(insp_rows))
+    if _meta_value(conn, "full_rebuild_done") == "0":
+        # 旧库升级后的首次成功导入：无法判断旧覆盖是否可信，全量重建一次。
+        conn.execute("DELETE FROM coverage")  # 顺带清掉旧库可能残留的孤儿覆盖行
+        summary.update(full_rebuild=True,
+                       recomputed=sorted(recompute_all_coverage(conn), key=_natural_key))
+        conn.execute("DELETE FROM pending_coverage")
+        conn.execute(
+            "UPDATE schema_meta SET value = '1' WHERE key = 'full_rebuild_done'"
+        )
+        _save_import_summary(conn, summary)
+        return summary
+
+    pending = _pending_roll_ids(conn)
+    rev = _reverse_dependency_graph(conn)
+    seeds = [("parent", rid) for rid in changed_parents]
+    seeds += [("roll", rid) for rid in pending]
+    # 待刷新卷本身也要重算；依赖闭包给出它们的全部下游。
+    affected = _dependent_closure(rev, seeds) | set(pending)
+
+    # 报告按卷号自然排序，方便对照页面；落库仍严格按拓扑序（上游先算）。
+    recomputed = []
+    for rid in _topo_order(conn):
+        if rid not in affected:
+            continue
+        expected = _coverage_rows_for_roll(conn, rid)
+        if expected != _stored_coverage(conn, rid):
+            _write_coverage(conn, rid, expected)
+            recomputed.append(rid)
+        # 已按最新快照核对（无论是否改写），不再标记为待刷新。
+        conn.execute("DELETE FROM pending_coverage WHERE roll_id = ?", (rid,))
+
+    summary["recomputed"] = sorted(recomputed, key=_natural_key)
+
+    summary["still_pending"] = sorted(_pending_roll_ids(conn), key=_natural_key)
+    _save_import_summary(conn, summary)
+    return summary
 
 
 # ---------------------------------------------------------------- 接卷单
@@ -156,7 +297,8 @@ def import_csvs(conn, parent_rows, insp_rows):
 def commit_order(conn, roll_id, raw_segments):
     """新建或整张更正接卷单。任一裁段非法/越界或形成循环引用则整单退回。
 
-    成功时只重算本卷覆盖，跳过引用本卷的下游卷（其覆盖保持提交时快照）。
+    成功时只重算本卷覆盖，跳过引用本卷的下游卷（其覆盖保持旧快照），
+    同时把直接下游登记到 pending_coverage，等下一次成功导入时补齐。
     raw_segments: [{source_type, source_ref, start_raw, end_raw, reversed}]
     """
     errors = []
@@ -176,6 +318,10 @@ def commit_order(conn, roll_id, raw_segments):
             continue
         if not ref:
             errors.append(f"第{i}段：来源卷号不能为空")
+            continue
+        if st == "roll" and ref == roll_id:
+            # 先于越界校验判断，避免“卷尚不存在/总长未知”掩盖循环引用。
+            errors.append(f"第{i}段：引用自身 {roll_id} 会形成循环引用")
             continue
         try:
             s = int(str(raw.get("start_raw")).strip())
@@ -236,9 +382,12 @@ def commit_order(conn, roll_id, raw_segments):
         "SELECT version FROM splice_orders WHERE roll_id = ?", (roll_id,)
     ).fetchone()
     version = (old["version"] + 1) if old else 1
+    old_coverage = _stored_coverage(conn, roll_id)
 
     conn.execute("DELETE FROM segments WHERE roll_id = ?", (roll_id,))
     conn.execute("DELETE FROM coverage WHERE roll_id = ?", (roll_id,))
+    # 本卷覆盖即将按新单重算，自身不再是“待刷新下游”。
+    conn.execute("DELETE FROM pending_coverage WHERE roll_id = ?", (roll_id,))
     if old:
         conn.execute(
             "UPDATE splice_orders SET version = ?, total_length_mm = ?, updated_at = ? "
@@ -259,7 +408,14 @@ def commit_order(conn, roll_id, raw_segments):
              s["start_mm"], s["end_mm"], s["reversed"]),
         )
     compute_coverage(conn, roll_id)
-    return dict(roll_id=roll_id, version=version, total_length_mm=total)
+    # 改单只重算本卷、跳过下游卷；把所有直接/间接下游登记为“待刷新”，
+    # 下一次成功导入时一起补齐（即使重传同一份 CSV）。
+    # 导入时会按内容逐卷比对，下游实际没变化就不会被算作重算。
+    rev = _reverse_dependency_graph(conn)
+    for child in sorted(_dependent_closure(rev, [("roll", roll_id)]), key=_natural_key):
+        _queue_pending(conn, child, roll_id)
+    return dict(roll_id=roll_id, version=version, total_length_mm=total,
+                coverage_changed=_stored_coverage(conn, roll_id) != old_coverage)
 
 
 def _would_create_cycle(conn, roll_id, new_refs):
@@ -312,12 +468,16 @@ def _insert_coverage(conn, roll_id, fs, fe, parent_id, ps, pe, orientation):
     )
 
 
-def compute_coverage(conn, roll_id):
-    """重算单卷未检覆盖。引用成品卷时读取其已提交覆盖快照，不递归重算。"""
-    conn.execute("DELETE FROM coverage WHERE roll_id = ?", (roll_id,))
+def _coverage_rows_for_roll(conn, roll_id):
+    """在内存中算出该卷“应有”的覆盖行，不落库。
+
+    引用成品卷时读取其已提交覆盖快照，不递归重算。返回按起点排序的元组列表，
+    便于与已存快照逐项比较（内容相同即视为无需重算）。
+    """
     segs = conn.execute(
         "SELECT * FROM segments WHERE roll_id = ? ORDER BY seq", (roll_id,)
     ).fetchall()
+    rows = []
     off = 0
     for seg in segs:
         s, e = seg["start_mm"], seg["end_mm"]
@@ -328,14 +488,14 @@ def compute_coverage(conn, roll_id):
                     fs, fe = off + (e - u2), off + (e - u1)
                 else:
                     fs, fe = off + (u1 - s), off + (u2 - s)
-                _insert_coverage(conn, roll_id, fs, fe, seg["source_ref"], u1, u2, rev)
+                rows.append((fs, fe, seg["source_ref"], u1, u2, rev))
         else:
-            rows = conn.execute(
+            src = conn.execute(
                 "SELECT * FROM coverage WHERE roll_id = ? AND start_mm < ? AND end_mm > ? "
                 "ORDER BY start_mm",
                 (seg["source_ref"], e, s),
             ).fetchall()
-            for row in rows:
+            for row in src:
                 c1, c2 = max(row["start_mm"], s), min(row["end_mm"], e)
                 if c1 >= c2:
                     continue
@@ -349,9 +509,41 @@ def compute_coverage(conn, roll_id):
                     fs, fe = off + (e - c2), off + (e - c1)
                 else:
                     fs, fe = off + (c1 - s), off + (c2 - s)
-                _insert_coverage(conn, roll_id, fs, fe, row["parent_roll_id"],
-                                 ps, pe, row["orientation"] ^ rev)
+                rows.append((fs, fe, row["parent_roll_id"], ps, pe,
+                             row["orientation"] ^ rev))
         off += e - s
+    rows.sort()
+    return rows
+
+
+def _stored_coverage(conn, roll_id):
+    return sorted(
+        (r["start_mm"], r["end_mm"], r["parent_roll_id"],
+         r["parent_start_mm"], r["parent_end_mm"], r["orientation"])
+        for r in conn.execute("SELECT * FROM coverage WHERE roll_id = ?", (roll_id,))
+    )
+
+
+def _write_coverage(conn, roll_id, rows):
+    conn.execute("DELETE FROM coverage WHERE roll_id = ?", (roll_id,))
+    for fs, fe, parent_id, ps, pe, orientation in rows:
+        _insert_coverage(conn, roll_id, fs, fe, parent_id, ps, pe, orientation)
+
+
+def compute_coverage(conn, roll_id):
+    """重算单卷未检覆盖。引用成品卷时读取其已提交覆盖快照，不递归重算。"""
+    _write_coverage(conn, roll_id, _coverage_rows_for_roll(conn, roll_id))
+
+
+def _queue_pending(conn, roll_id, reason_roll_id):
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    conn.execute(
+        "INSERT INTO pending_coverage(roll_id, reason_roll_id, queued_at) "
+        "VALUES(?, ?, ?) ON CONFLICT(roll_id) DO UPDATE SET "
+        "reason_roll_id = excluded.reason_roll_id, queued_at = excluded.queued_at",
+        (roll_id, reason_roll_id, now),
+    )
+
 
 
 def _topo_order(conn):
@@ -384,9 +576,12 @@ def _topo_order(conn):
 
 
 def recompute_all_coverage(conn):
-    """CSV 导入后按拓扑序重算全部成品卷覆盖。"""
+    """按拓扑序重算全部成品卷覆盖（旧库升级后首次导入 / 需要全量重建时用）。"""
+    done = []
     for rid in _topo_order(conn):
         compute_coverage(conn, rid)
+        done.append(rid)
+    return done
 
 
 # ---------------------------------------------------------------- 查询

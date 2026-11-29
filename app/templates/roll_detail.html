@@ -48,5 +48,11 @@
   </table>
   {% else %}<p class="muted">整卷均已检，无未检区间。</p>{% endif %}
   <p class="muted">注意：本卷若引用了其他成品卷，此处为其<b>提交时</b>的覆盖快照；上游改单后本卷不会自动重算（按需求跳过下游重算）。</p>
+  {% if pending %}
+  <p style="color:#b5651d">
+    <b>本卷覆盖待刷新</b>：上游 <code>{{ pending.reason_roll_id }}</code> 已更正，本卷仍是旧快照。
+    下次成功导入 CSV（哪怕重传同一份文件）时会自动补齐。
+  </p>
+  {% endif %}
 </div>
 {% endblock %}

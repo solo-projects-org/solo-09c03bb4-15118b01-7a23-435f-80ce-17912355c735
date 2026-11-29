@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """交付前自测：对照需求逐项验证。运行：python3 tests/selftest.py"""
 import os
+import random
 import sys
 import tempfile
 
@@ -53,8 +54,9 @@ def commit_err(conn, roll_id, segs):
 def import_ok(conn, prows, irows):
     conn.execute("BEGIN IMMEDIATE")
     try:
-        svc.import_csvs(conn, prows, irows)
+        summary = svc.import_csvs(conn, prows, irows)
         conn.execute("COMMIT")
+        return summary
     except Exception:
         conn.execute("ROLLBACK")
         raise
@@ -86,6 +88,23 @@ def cov_rows(conn, rid):
     return [tuple(r) for r in conn.execute(
         "SELECT start_mm, end_mm, parent_roll_id, parent_start_mm, parent_end_mm, orientation "
         "FROM coverage WHERE roll_id = ? ORDER BY start_mm", (rid,)).fetchall()]
+
+
+def all_coverage(conn):
+    return {r["roll_id"]: cov_rows(conn, r["roll_id"]) for r in conn.execute(
+        "SELECT roll_id FROM splice_orders ORDER BY roll_id")}
+
+
+def full_rebuild_reference(conn):
+    """对照实现：清空全部覆盖，按拓扑序用原有算法全量重算。"""
+    conn.execute("DELETE FROM coverage")
+    svc.recompute_all_coverage(conn)
+    return all_coverage(conn)
+
+
+def pending_ids(conn):
+    return [r["roll_id"] for r in conn.execute(
+        "SELECT roll_id FROM pending_coverage ORDER BY roll_id")]
 
 
 def ivtuples(result):
@@ -237,9 +256,11 @@ ok("已检区间超出卷长 → 整批退回，原数据不变")
 import_ok(conn, [], [("P1002", 0, 8000)])
 res = query(conn, "F001", 8000, 9000)
 assert ivtuples(res) == []
-ok("重导已检区间后全量重算：F001 倒卷段变为全检")
+ok("重导已检区间后重算：F001 倒卷段变为全检")
 
 import_ok(conn, [], [("P1002", 1000, 8000)])  # 还原样例
+assert query(conn, "F001", 8000, 9000)["intervals"]
+ok("再次重导还原：F001 倒卷段未检区间恢复")
 
 # ---------------------------------------------------------------- 查询快照隔离
 conn2 = dbmod.connect(conn.execute("PRAGMA database_list").fetchone()[2])
@@ -284,6 +305,208 @@ assert cov_rows(conn3, "F002") == [
     (5000, 8000, "P1003", 3000, 6000, 0),
 ]
 ok("load_sample 幂等：重复载入不覆盖已有接卷单")
+
+# ================================================================ 增量导入
+# 独立环境：样例母卷/已检区间 + F001(含倒卷) + F002(引用 F001) + F003(引用 F002)
+conn4 = fresh_conn()
+import_ok(conn4, prows, irows)
+commit_ok(conn4, "F001", [seg("parent", "P1001", 4000, 9000),
+                          seg("parent", "P1002", 0, 4000, rev=1)])
+commit_ok(conn4, "F002", [seg("roll", "F001", 1000, 5000),
+                          seg("parent", "P1003", 2000, 6000)])
+commit_ok(conn4, "F003", [seg("roll", "F002", 0, 3000)])
+
+# ---- 拆分/合并后覆盖相同 → 不重算
+r = import_ok(conn4, [], [("P1001", 0, 3000), ("P1001", 3000, 5000),
+                          ("P1001", 7000, 12000)])
+assert r["recomputed"] == [] and r["changed_parents"] == []
+assert pending_ids(conn4) == []
+ok("已检区间拆分后覆盖相同：归一化比较，不重算任何卷")
+
+r = import_ok(conn4, [], [("P1001", 0, 5000), ("P1001", 7000, 12000)])
+assert r["recomputed"] == []
+ok("重传同一份文件：未重算任何卷，也不报变化")
+
+# ---- 只有裁段取到的区间变化才重算
+# 在 P1001 的 [0,4000) 里挖掉 [2000,3000)：F001 裁段 [4000,9000) 取不到，不重算。
+r = import_ok(conn4, [], [("P1001", 0, 2000), ("P1001", 3000, 5000),
+                          ("P1001", 7000, 12000)])
+assert r["changed_parents"] == ["P1001"] and r["recomputed"] == []
+ok("已检区间变化但不在任何裁段取料范围内：不重算")
+
+# P1001 的 [5000,5500) 被 F001 取到：F001 及其下游 F002/F003 重算。
+r = import_ok(conn4, [], [("P1001", 0, 5500), ("P1001", 7000, 12000)])
+assert r["recomputed"] == ["F001", "F002", "F003"], r
+res = query(conn4, "F003", 0, 3000)
+assert ivtuples(res) == [(500, 2000, "P1001", 5500, 7000)]
+ok("裁段取到的未检区间变化：按依赖闭包重算本卷与全部下游，查询结果正确")
+
+# ---- 倒卷按实际取料位置判断
+# 先还原 P1001（会使 F001/F002/F003 各重算一次）。
+r = import_ok(conn4, [], [("P1001", 0, 5000), ("P1001", 7000, 12000)])
+assert r["recomputed"] == ["F001", "F002", "F003"], r
+# F001 第二段是 P1002[0,4000) 倒卷，实际取料范围仍是母卷 [0,4000)；
+# 把 P1002 的 [4000,5000) 改为未检，不在取料范围内 → 不重算。
+r = import_ok(conn4, [], [("P1002", 1000, 4000), ("P1002", 5000, 8000)])
+assert r["changed_parents"] == ["P1002"] and r["recomputed"] == []
+ok("倒卷段：变化区间不在实际取料范围内时不重算")
+
+# 改 P1002 的 [500,1500)（倒卷段取到了）→ F001 重算。
+# F002 只取 F001[1000,5000)，落在 F001 的 [1500,3000) 未检段内，母卷出处未变，
+# 故 F002 的实际取料未变，其快照无需改写（下游按内容比对，不误算）。
+r = import_ok(conn4, [], [("P1002", 0, 500), ("P1002", 1500, 8000)])
+assert r["recomputed"] == ["F001"], r
+assert cov_rows(conn4, "F001") == [
+    (1000, 3000, "P1001", 5000, 7000, 0),
+    (7500, 8500, "P1002", 500, 1500, 1),
+]
+res = query(conn4, "F001", 7500, 8500)
+assert ivtuples(res) == [(7500, 8500, "P1002", 500, 1500)]
+ok("倒卷段取料范围内的已检变化：按反向换算正确重算")
+
+# 还原 P1002
+import_ok(conn4, [], [("P1002", 1000, 8000)])
+assert query(conn4, "F001", 8500, 9000)["intervals"][0]["parent"] == "P1002"
+
+# ---- 多级接卷：只重算实际受影响的层级
+# F003 只取 F002[0,3000)；F002 未检 [0,2000) 来自 F001 的 [1000,3000)，
+# 即 F001 的 [1000,3000) → 母卷 P1001[5000,7000)。改 P1001 的 [7000,...) 不影响。
+r = import_ok(conn4, [], [("P1001", 0, 5000), ("P1001", 7000, 11800)])
+assert r["recomputed"] == []
+ok("多级接卷：改动未被任何裁段取到的母卷区间，整条链都不重算")
+
+# ---- 接卷单更正后，下游仍是旧快照；下次成功导入补齐（即使重传同一文件）
+import_ok(conn4, [], [("P1001", 0, 5000), ("P1001", 7000, 12000),
+                      ("P1002", 1000, 8000), ("P1003", 0, 3000)])
+assert pending_ids(conn4) == []
+commit_ok(conn4, "F001", [seg("parent", "P1001", 3000, 8000),
+                          seg("parent", "P1002", 0, 4000, rev=1)])
+assert pending_ids(conn4) == ["F002", "F003"]
+assert query(conn4, "F002", 0, 3000)["intervals"][0]["start"] == 0  # 旧快照仍在
+ok("更正 F001 后：下游 F002/F003 标记待刷新，查询仍按旧快照")
+
+# 重传同一份（内容完全相同的）CSV：F001 的出处/取料未变、F002 待刷新必须补齐。
+r = import_ok(conn4, prows, irows)
+assert r["recomputed"] == ["F002", "F003"], r
+assert pending_ids(conn4) == []
+res = query(conn4, "F002", 0, 3000)
+assert ivtuples(res) == [(1000, 3000, "P1001", 5000, 7000)]
+ok("重传同一份 CSV：补齐待刷新下游 F002 及其下游 F003，快照更新")
+
+# ---- 导入失败：原数据、覆盖、待刷新标记都不动
+commit_ok(conn4, "F001", [seg("parent", "P1001", 4000, 9000),
+                          seg("parent", "P1002", 0, 4000, rev=1)])
+pending_before = pending_ids(conn4)
+cov_before = all_coverage(conn4)
+pot_before = conn4.execute("SELECT id FROM inspected_intervals ORDER BY id").fetchall()
+errs = import_err(conn4, [], [("P1002", 0, 99999)])
+assert errs
+assert pending_ids(conn4) == pending_before
+assert all_coverage(conn4) == cov_before
+assert conn4.execute("SELECT id FROM inspected_intervals ORDER BY id").fetchall() == pot_before
+ok("导入失败整批回滚：原始数据、覆盖、待刷新标记全部保持")
+
+r = import_ok(conn4, [], [])
+assert r["recomputed"] == ["F002", "F003"] and pending_ids(conn4) == []
+ok("失败后的下一次成功导入仍会补上待刷新的改单影响")
+
+# ---- 全量重算对照：增量结果与“清空重算”逐行一致（含倒卷/多级引用）
+conn4.execute("BEGIN IMMEDIATE")
+svc.import_csvs(conn4, prows, irows)
+conn4.execute("COMMIT")
+random.seed(7)
+parents = ["P1001", "P1002", "P1003"]
+lengths = {"P1001": 12000, "P1002": 8000, "P1003": 6000}
+
+
+def query_sample(conn):
+    out = {}
+    for rid, total in conn.execute(
+            "SELECT roll_id, total_length_mm FROM splice_orders ORDER BY roll_id"):
+        for a, b in [(0, total), (0, min(total, 1000)),
+                     (max(total - 1000, 0), total)]:
+            out[(rid, a, b)] = ivtuples(query(conn, rid, a, b))
+    return out
+
+
+for step in range(25):
+    import_ok(conn4, [], [])  # 先清空待刷新队列之外的噪声
+    insp = []
+    for p in random.sample(parents, k=random.randint(1, 3)):
+        cuts = sorted(random.sample(range(0, lengths[p] + 1), 4))
+        for a, b in zip(cuts[::2], cuts[1::2]):
+            if a < b and random.random() < 0.8:
+                insp.append((p, a, b))
+    if step % 3 == 0:
+        # 偶发更正上游卷，制造待刷新下游
+        commit_ok(conn4, "F001", [seg("parent", "P1001", 4000, 9000),
+                                  seg("parent", "P1002", 0, 4000, rev=1)])
+    r = import_ok(conn4, [], insp)
+    incremental_cov = all_coverage(conn4)
+    incremental_q = query_sample(conn4)
+    reference_cov = full_rebuild_reference(conn4)
+    reference_q = query_sample(conn4)
+    assert incremental_cov == reference_cov, (step, incremental_cov, reference_cov)
+    assert incremental_q == reference_q, (step, incremental_q, reference_q)
+    # 还原增量状态，继续下一轮
+    conn4.execute("BEGIN IMMEDIATE")
+    svc.import_csvs(conn4, [], insp)
+    conn4.execute("COMMIT")
+ok("随机 25 轮导入：增量覆盖与全量重建逐行一致，未检查询结果也一致")
+
+# ---- 旧 SQLite 库升级：首次导入全量重建一次
+legacy_path = os.path.join(tempfile.mkdtemp(prefix="foiltest-legacy-"), "old.db")
+lconn = dbmod.connect(legacy_path)
+lconn.execute("PRAGMA journal_mode = WAL")
+lconn.executescript("""
+CREATE TABLE parent_rolls (roll_id TEXT PRIMARY KEY, length_mm INTEGER NOT NULL);
+CREATE TABLE inspected_intervals (id INTEGER PRIMARY KEY AUTOINCREMENT,
+  roll_id TEXT NOT NULL REFERENCES parent_rolls(roll_id) ON DELETE CASCADE,
+  start_mm INTEGER NOT NULL, end_mm INTEGER NOT NULL);
+CREATE TABLE splice_orders (roll_id TEXT PRIMARY KEY, version INTEGER NOT NULL,
+  total_length_mm INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE segments (id INTEGER PRIMARY KEY AUTOINCREMENT,
+  roll_id TEXT NOT NULL REFERENCES splice_orders(roll_id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL, source_type TEXT NOT NULL, source_ref TEXT NOT NULL,
+  start_mm INTEGER NOT NULL, end_mm INTEGER NOT NULL, reversed INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (roll_id, seq));
+CREATE TABLE coverage (id INTEGER PRIMARY KEY AUTOINCREMENT, roll_id TEXT NOT NULL,
+  start_mm INTEGER NOT NULL, end_mm INTEGER NOT NULL, parent_roll_id TEXT NOT NULL,
+  parent_start_mm INTEGER NOT NULL, parent_end_mm INTEGER NOT NULL,
+  orientation INTEGER NOT NULL DEFAULT 0);
+INSERT INTO parent_rolls VALUES ('P1001', 12000), ('P1002', 8000);
+INSERT INTO inspected_intervals(roll_id, start_mm, end_mm) VALUES
+  ('P1001', 0, 5000), ('P1001', 7000, 12000), ('P1002', 1000, 8000);
+INSERT INTO splice_orders VALUES ('X1', 1, 9000, 't', 't');
+INSERT INTO segments(roll_id, seq, source_type, source_ref, start_mm, end_mm, reversed)
+  VALUES ('X1', 0, 'parent', 'P1001', 4000, 9000, 0);
+INSERT INTO coverage(roll_id, start_mm, end_mm, parent_roll_id,
+  parent_start_mm, parent_end_mm, orientation)
+  VALUES ('X1', 999, 1999, 'STALE', 1, 2, 0);  -- 故意放一条旧/错覆盖
+""")
+lconn.close()
+dbmod.init_db(legacy_path)
+lconn = dbmod.connect(legacy_path)
+r = import_ok(lconn, [], [])
+assert r["full_rebuild"] and r["recomputed"] == ["X1"], r
+assert cov_rows(lconn, "X1") == [(1000, 3000, "P1001", 5000, 7000, 0)]
+assert lconn.execute(
+    "SELECT value FROM schema_meta WHERE key='full_rebuild_done'").fetchone()[0] == "1"
+r = import_ok(lconn, [], [])
+assert not r["full_rebuild"] and r["recomputed"] == []
+ok("旧库升级后首次导入全量重建一次（清掉错覆盖），之后恢复增量")
+lconn.close()
+
+# ---- 导入摘要落库：导入页可回看实际重算的卷号
+summary = svc.load_import_summary(conn4)
+assert summary["parent_count"] == 0  # 上一次导入只传了已检区间
+r = import_ok(conn4, [], [("P1003", 0, 6000)])
+summary = svc.load_import_summary(conn4)
+assert summary["insp_count"] == 1 and "F002" in summary["recomputed"], summary
+assert svc.load_import_summary(fresh_conn()) is None
+ok("导入摘要落库：导入页可回看最近一次实际重算的卷号，新库为空")
+
+conn4.close()
 
 conn.close()
 conn3.close()
